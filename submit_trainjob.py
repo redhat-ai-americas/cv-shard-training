@@ -43,12 +43,16 @@ def k8s(method, path, body=None, timeout=60):
     return text
 
 
-def build_train_job(name, manifest_path, phase, metrics_dir, checkpoint, epochs, suspend=False):
+def build_train_job(
+    name, manifest_path, phase, metrics_dir, checkpoint, epochs, pretrained="", suspend=False
+):
     env = [
         {"name": "PYTHONPATH", "value": "/data/pydeps"},
         {"name": "METRICS_DIR", "value": metrics_dir},
         {"name": "CHECKPOINT", "value": checkpoint},
     ]
+    if pretrained:
+        env.append({"name": "PRETRAINED", "value": pretrained})
     if epochs:
         env.append({"name": "EPOCHS", "value": str(epochs)})
     return {
@@ -233,7 +237,9 @@ def tail_rank0(name):
         return
 
 
-def submit(manifest_path, metrics_path, timeout_sec, phase, metrics_dir, checkpoint, epochs):
+def submit(
+    manifest_path, metrics_path, timeout_sec, phase, metrics_dir, checkpoint, epochs, pretrained=""
+):
     if phase not in {"train", "eval"}:
         raise SystemExit(f"unknown phase {phase}")
     source = Path(manifest_path)
@@ -250,7 +256,9 @@ def submit(manifest_path, metrics_path, timeout_sec, phase, metrics_dir, checkpo
     filename = "test-metrics.json" if phase == "eval" else "train-metrics.json"
     produced = f"{metrics_dir.rstrip('/')}/{filename}"
     name = prefix + time.strftime("%m%d%H%M%S")
-    body = build_train_job(name, job_manifest, phase, metrics_dir, checkpoint, epochs)
+    body = build_train_job(
+        name, job_manifest, phase, metrics_dir, checkpoint, epochs, pretrained=pretrained
+    )
     print(f"creating TrainJob {name} phase={phase} manifest={job_manifest}", flush=True)
     k8s(
         "POST",
@@ -282,7 +290,8 @@ def main():
     parser.add_argument("--phase", choices=("train", "eval"), default="train")
     parser.add_argument("--timeout", type=int, default=TIMEOUT_SEC)
     parser.add_argument("--metrics-dir", default="/data/metrics")
-    parser.add_argument("--checkpoint", default="/data/models/resnet18.pt")
+    parser.add_argument("--checkpoint", default="/data/models/resnet50.pt")
+    parser.add_argument("--pretrained", default="/data/models/resnet50-imagenet.pth")
     parser.add_argument("--epochs", type=int, default=0)
     args = parser.parse_args()
     submit(
@@ -293,6 +302,7 @@ def main():
         args.metrics_dir,
         args.checkpoint,
         args.epochs,
+        args.pretrained,
     )
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train or evaluate ResNet18 with DDP on WebDataset shards."""
+"""Train or evaluate ResNet-50 with DDP on the prepared RarePlanes set."""
 
 import argparse
 import json
@@ -39,7 +39,7 @@ def build_loader(paths, batch_size, workers):
     transform = transforms.Compose(
         [
             transforms.ToTensor(),
-            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
+            transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
         ]
     )
 
@@ -68,9 +68,10 @@ def build_loader(paths, batch_size, workers):
     )
 
 
-CHECKPOINT = os.environ.get("CHECKPOINT", "/data/models/resnet18.pt")
-LEARNING_RATE = 0.05
-EPOCHS = 1
+CHECKPOINT = os.environ.get("CHECKPOINT", "/data/models/resnet50.pt")
+PRETRAINED = os.environ.get("PRETRAINED", "/data/models/resnet50-imagenet.pth")
+LEARNING_RATE = 0.01
+EPOCHS = 5
 
 
 def write_metrics(path, payload):
@@ -90,16 +91,36 @@ def save_checkpoint(model, classes):
     torch.save({"state_dict": model.module.state_dict(), "classes": classes}, target)
 
 
+def load_state(path, device):
+    try:
+        blob = torch.load(path, map_location=device, weights_only=True)
+    except TypeError:
+        blob = torch.load(path, map_location=device)
+    if isinstance(blob, dict) and "state_dict" in blob:
+        return blob["state_dict"]
+    return blob
+
+
+def build_model(num_classes):
+    path = Path(PRETRAINED)
+    if not path.is_file():
+        raise SystemExit(f"missing ImageNet weights {path}")
+    model = models.resnet50(weights=None)
+    model.load_state_dict(load_state(path, "cpu"))
+    model.fc = torch.nn.Linear(model.fc.in_features, num_classes)
+    return model
+
+
 def load_model(num_classes, device):
     target = Path(CHECKPOINT)
     if not target.is_file():
         raise SystemExit(f"missing checkpoint {target}")
+    model = models.resnet50(weights=None)
+    model.fc = torch.nn.Linear(model.fc.in_features, num_classes)
     try:
         blob = torch.load(target, map_location=device, weights_only=False)
     except TypeError:
         blob = torch.load(target, map_location=device)
-    model = models.resnet18(weights=None)
-    model.fc = torch.nn.Linear(model.fc.in_features, num_classes)
     model.load_state_dict(blob["state_dict"])
     return model.to(device)
 
@@ -208,10 +229,7 @@ def main():
                 f"shards={len(shards)} world_size={dist.get_world_size()}",
                 flush=True,
             )
-        loader = build_loader(shards, args.batch_size, args.workers)
-        model = models.resnet18(weights=None)
-        model.fc = torch.nn.Linear(model.fc.in_features, num_classes)
-        model = DDP(model.to(device), device_ids=[local_rank])
+        model = DDP(build_model(num_classes).to(device), device_ids=[local_rank])
         optimizer = torch.optim.SGD(model.parameters(), lr=LEARNING_RATE, momentum=0.9)
         started = time.perf_counter()
         first_batch = None
@@ -220,29 +238,35 @@ def main():
         last_scores = None
         history = []
         for epoch in range(args.epochs):
+            # A new loader each epoch. The shard list is finite, so one pass exhausts it.
+            # join() covers a shorter list on one GPU: the last shard is smaller, and
+            # split_by_node would otherwise make the two ranks run different collectives.
+            loader = build_loader(shards, args.batch_size, args.workers)
             images = 0
             correct = 0
             total_loss = 0.0
             steps = 0
             matrix = torch.zeros((num_classes, num_classes), dtype=torch.int64)
-            for images_batch, labels in loader:
-                if first_batch is None:
-                    first_batch = time.perf_counter() - started
-                    if rank == 0:
-                        print(f"time_to_first_batch_sec={first_batch:.3f}", flush=True)
-                images_batch = images_batch.to(device, non_blocking=True)
-                labels = labels.to(device, non_blocking=True)
-                optimizer.zero_grad(set_to_none=True)
-                logits = model(images_batch)
-                loss = loss_fn(logits, labels)
-                loss.backward()
-                optimizer.step()
-                predicted = logits.argmax(dim=1)
-                images += images_batch.size(0)
-                correct += (predicted == labels).sum().item()
-                total_loss += float(loss.item())
-                steps += 1
-                add_confusion(matrix, labels, predicted)
+            with model.join():
+                for images_batch, labels in loader:
+                    if first_batch is None:
+                        first_batch = time.perf_counter() - started
+                        if rank == 0:
+                            print(f"time_to_first_batch_sec={first_batch:.3f}", flush=True)
+                    images_batch = images_batch.to(device, non_blocking=True)
+                    labels = labels.to(device, non_blocking=True)
+                    optimizer.zero_grad(set_to_none=True)
+                    logits = model(images_batch)
+                    loss = loss_fn(logits, labels)
+                    loss.backward()
+                    optimizer.step()
+                    predicted = logits.argmax(dim=1)
+                    images += images_batch.size(0)
+                    correct += (predicted == labels).sum().item()
+                    total_loss += float(loss.item())
+                    steps += 1
+                    add_confusion(matrix, labels, predicted)
+            del loader
             last_reduced = reduce_stats(device, images, correct, steps, total_loss)
             scores = reduced_scores(matrix, device, manifest["classes"])
             total_images += float(last_reduced[0].item())
@@ -271,19 +295,20 @@ def main():
         if first_batch is None:
             first_batch = time.perf_counter() - started
         elapsed = time.perf_counter() - started
-        del loader
         if rank == 0:
             save_checkpoint(model, manifest["classes"])
             seen = float(last_reduced[0].item())
             train_steps = max(int(last_reduced[2].item()), 1)
+            # loss, accuracy, images, and steps describe the last epoch.
+            # train_seconds and images_per_sec cover every epoch.
             write_metrics(
                 args.metrics,
                 {
                     "phase": "train",
-                    "model": "resnet18",
+                    "model": "resnet50",
                     "images": int(seen),
                     "steps": int(last_reduced[2].item()),
-                    "epoch_seconds": round(elapsed, 3),
+                    "train_seconds": round(elapsed, 3),
                     "images_per_sec": round(total_images / elapsed, 2) if elapsed else 0,
                     "time_to_first_batch_sec": round(first_batch, 3),
                     "loss": round(float(last_reduced[3].item()) / train_steps, 4),
@@ -348,7 +373,7 @@ def main():
                 args.metrics,
                 {
                     "phase": "eval",
-                    "model": "resnet18",
+                    "model": "resnet50",
                     "test_images": int(seen),
                     "test_steps": int(reduced[2].item()),
                     "test_seconds": round(elapsed, 3),

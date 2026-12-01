@@ -6,8 +6,9 @@ import unittest
 from pathlib import Path
 
 import gpu_sample
+import prepare_rareplanes
 import submit_trainjob
-from generate_images import generate
+from rareplanes_classes import CLASSES, classify_make, interior_box
 
 
 class GpuMetricsTest(unittest.TestCase):
@@ -55,16 +56,144 @@ class GpuMetricsTest(unittest.TestCase):
         self.assertEqual(submit_trainjob.gpu_metric_batch(root, "eval")[0][1], 1.0)
 
 
-class GenerateGuardTest(unittest.TestCase):
-    def test_smaller_count_does_not_delete_a_larger_corpus(self):
-        root = Path(tempfile.mkdtemp())
-        folder = root / "truck"
-        folder.mkdir()
-        for index in range(3):
-            (folder / f"{index:06d}.jpg").write_bytes(b"jpeg")
+class RarePlanesClassTest(unittest.TestCase):
+    def test_known_makes_cover_the_seven_classes(self):
+        self.assertEqual(classify_make("Cessna_172"), "small_single_prop")
+        self.assertEqual(classify_make("Cessna_310"), "small_multi_prop")
+        self.assertEqual(classify_make("Bombardier_Learjet"), "small_jet")
+        self.assertEqual(classify_make("ATR_ATR-72"), "medium_prop")
+        self.assertEqual(classify_make("Boeing_737"), "medium_twin_jet")
+        self.assertEqual(classify_make("Boeing_777-300"), "large_twin_jet")
+        self.assertEqual(classify_make("Airbus_A380"), "large_quad_jet")
+        self.assertEqual(classify_make("Boeing_727"), "excluded")
+        self.assertEqual(classify_make("Not_A_Plane"), "unknown")
+        self.assertEqual(len(CLASSES), 7)
+
+    def test_border_and_tiny_boxes_are_rejected(self):
+        self.assertTrue(interior_box(10, 10, 40, 40, 100, 100))
+        self.assertFalse(interior_box(0, 10, 40, 40, 100, 100))
+        self.assertFalse(interior_box(10, 10, 99, 40, 100, 100))
+        self.assertFalse(interior_box(10, 10, 17, 40, 100, 100))
+
+    def test_crops_from_one_image_stay_in_one_split(self):
+        images = []
+        for class_id in range(2):
+            for index in range(6):
+                images.append(
+                    {
+                        "stem": f"class-{class_id}-{index}",
+                        "boxes": [
+                            {
+                                "class_id": class_id,
+                                "xmin": 10,
+                                "ymin": 10,
+                                "xmax": 40,
+                                "ymax": 40,
+                            }
+                        ]
+                        * 2,
+                    }
+                )
+        images.append(
+            {
+                "stem": "shared",
+                "boxes": [
+                    {"class_id": 0, "xmin": 10, "ymin": 10, "xmax": 40, "ymax": 40},
+                    {"class_id": 1, "xmin": 12, "ymin": 12, "xmax": 42, "ymax": 42},
+                ],
+            }
+        )
+        train, test = prepare_rareplanes.select_splits(images, 2, 2, 1, 17, ["a", "b"])
+        train_stems = {sample["stem"] for sample in train}
+        test_stems = {sample["stem"] for sample in test}
+        self.assertTrue(train_stems.isdisjoint(test_stems))
+        for class_id in range(2):
+            self.assertEqual(sum(sample["class_id"] == class_id for sample in train), 2)
+            self.assertEqual(sum(sample["class_id"] == class_id for sample in test), 1)
+
+    def test_shard_layout_gives_each_gpu_the_same_count(self):
+        per_shard, n_shards, kept = prepare_rareplanes.even_shard_layout(35000, 2000)
+        self.assertEqual(per_shard * n_shards, kept)
+        self.assertEqual(n_shards % 2, 0)
+        self.assertLessEqual(per_shard, 2000)
+        per_shard, n_shards, kept = prepare_rareplanes.even_shard_layout(3500, 2000)
+        self.assertEqual(per_shard * n_shards, kept)
+        self.assertEqual(n_shards % 2, 0)
+
+    def test_short_class_refuses_to_prepare(self):
         with self.assertRaises(SystemExit):
-            generate(1, root)
-        self.assertEqual(len(list(folder.glob("*.jpg"))), 3)
+            prepare_rareplanes.require_kept({"small_single_prop": 10}, 5500)
+
+    def test_stamp_skips_a_second_prepare(self):
+        root = Path(tempfile.mkdtemp())
+        shard_dir = root / "shards"
+        work_dir = root / "work"
+        weights = root / "resnet50-imagenet.pth"
+        weights.write_bytes(b"weights")
+        for split in ("train", "test"):
+            folder = shard_dir / split
+            folder.mkdir(parents=True)
+            (folder / "shard-000000.tar").write_bytes(b"tar")
+            (folder / "shard-000001.tar").write_bytes(b"tar")
+        manifest = {
+            "classes": list(CLASSES),
+            "num_classes": 7,
+            "image_count": 4,
+            "train": {
+                "shard_dir": str(shard_dir / "train"),
+                "shards": ["shard-000000.tar", "shard-000001.tar"],
+                "image_count": 2,
+                "shard_count": 2,
+            },
+            "test": {
+                "shard_dir": str(shard_dir / "test"),
+                "shards": ["shard-000000.tar", "shard-000001.tar"],
+                "image_count": 2,
+                "shard_count": 2,
+            },
+        }
+        (shard_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        config = {
+            "shard_dir": str(shard_dir),
+            "work_dir": str(work_dir),
+            "weights": str(weights),
+            "manifest": str(root / "artifact.json"),
+            "train_per_class": 5000,
+            "test_per_class": 500,
+            "minimum_kept": 5500,
+            "seed": 17,
+            "images_per_shard": 2000,
+        }
+        prepare_rareplanes.write_json(
+            work_dir / "stamp.json",
+            {
+                "rules": prepare_rareplanes.RULES,
+                "seed": 17,
+                "train_per_class": 5000,
+                "test_per_class": 500,
+                "classes": list(CLASSES),
+                "shard_dir": str(shard_dir),
+                "weights": str(weights),
+            },
+        )
+        previous_minimum = prepare_rareplanes.WEIGHT_BYTES
+        prepare_rareplanes.WEIGHT_BYTES = 4
+
+        def fail_download(*_args, **_kwargs):
+            raise AssertionError("prepare tried to download")
+
+        previous_list = prepare_rareplanes.list_keys
+        prepare_rareplanes.list_keys = fail_download
+        try:
+            first = prepare_rareplanes.prepare(config)
+            second = prepare_rareplanes.prepare(config)
+        finally:
+            prepare_rareplanes.WEIGHT_BYTES = previous_minimum
+            prepare_rareplanes.list_keys = previous_list
+        self.assertEqual(first["image_count"], 4)
+        self.assertEqual(second["image_count"], 4)
+        self.assertTrue((root / "artifact.json").is_file())
+        self.assertFalse(prepare_rareplanes.stamp_matches(prepare_rareplanes.read_stamp(work_dir / "stamp.json"), {**config, "seed": 99}))
 
 
 if __name__ == "__main__":

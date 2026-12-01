@@ -1,4 +1,4 @@
-"""Split, pack, train, and evaluate as separate pipeline steps."""
+"""Prepare RarePlanes, fine-tune ResNet-50, and evaluate as separate pipeline steps."""
 
 import argparse
 import json
@@ -18,53 +18,19 @@ PIPELINE_HOST = "https://ds-pipeline-dspa.cv-shard-training.svc.cluster.local:84
 DASHBOARD = "https://rh-ai.apps.ocp.9j696.sandbox5421.opentlc.com"
 PACKAGE = "/opt/app-root/src/cv_shard_pipeline.yaml"
 NAMESPACE = "cv-shard-training"
-PIPELINE_NAME = "overhead-shard-training"
-VERSION_NAME = "v2"
-EXPERIMENT_NAME = "overhead-shard-training"
-MLFLOW_EXPERIMENT = "overhead-shard-training"
-DESCRIPTION = "Split, pack, train, and evaluate the overhead image classifier"
+PIPELINE_NAME = "rareplanes-classification"
+VERSION_NAME = "v1"
+EXPERIMENT_NAME = "rareplanes-classification"
+MLFLOW_EXPERIMENT = "rareplanes-classification"
+DESCRIPTION = "Prepare RarePlanes, fine-tune ResNet-50, and evaluate"
 
 
 @dsl.component(base_image=BASE_IMAGE, pip_index_urls=PYPI)
-def split_dataset(
-    raw_dir: str,
+def prepare_dataset(
     shard_dir: str,
-    max_per_class: int,
-    split_file: Output[Artifact],
-    metrics: Output[Metrics],
-):
-    import json
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    shared = str(Path(shard_dir).parent / "splits" / "split.json")
-    subprocess.check_call(
-        [
-            sys.executable,
-            "/data/code/split_dataset.py",
-            "--raw",
-            raw_dir,
-            "--output",
-            split_file.path,
-            "--max-per-class",
-            str(max_per_class),
-            "--shared",
-            shared,
-        ]
-    )
-    target = Path(split_file.path)
-    if target.is_dir():
-        target = target / "split.json"
-    payload = json.loads(target.read_text(encoding="utf-8"))
-    metrics.log_metric("train_count", float(payload["train_count"]))
-    metrics.log_metric("test_count", float(payload["test_count"]))
-
-
-@dsl.component(base_image=BASE_IMAGE, pip_index_urls=PYPI)
-def pack_shards(
-    shard_dir: str,
-    split_file: Input[Artifact],
+    weights: str,
+    train_per_class: int,
+    test_per_class: int,
     manifest: Output[Artifact],
     metrics: Output[Metrics],
 ):
@@ -76,28 +42,41 @@ def pack_shards(
     subprocess.check_call(
         [
             sys.executable,
-            "/data/code/pack_shards.py",
-            "--split",
-            split_file.path,
-            "--shards",
+            "/data/code/prepare_rareplanes.py",
+            "--shard-dir",
             shard_dir,
+            "--weights",
+            weights,
             "--manifest",
             manifest.path,
+            "--train-per-class",
+            str(train_per_class),
+            "--test-per-class",
+            str(test_per_class),
         ]
     )
     target = Path(manifest.path)
     if target.is_dir():
         target = target / "manifest.json"
     payload = json.loads(target.read_text(encoding="utf-8"))
+    metrics.log_metric("train_count", float(payload["train"]["image_count"]))
+    metrics.log_metric("test_count", float(payload["test"]["image_count"]))
     metrics.log_metric("image_count", float(payload["image_count"]))
-    metrics.log_metric("train_shards", float(payload["train"]["shard_count"]))
-    metrics.log_metric("test_shards", float(payload["test"]["shard_count"]))
+
+    def class_key(label):
+        return "".join(ch if ch.isalnum() else "_" for ch in str(label))
+
+    for name, counts in payload["class_counts"].items():
+        key = class_key(name)
+        metrics.log_metric(f"train_{key}", float(counts["train"]))
+        metrics.log_metric(f"test_{key}", float(counts["test"]))
 
 
 @dsl.component(base_image=BASE_IMAGE, pip_index_urls=PYPI)
 def train(
     metrics_dir: str,
     checkpoint: str,
+    pretrained: str,
     epochs: int,
     manifest: Input[Artifact],
     report: Output[Artifact],
@@ -123,6 +102,8 @@ def train(
             metrics_dir,
             "--checkpoint",
             checkpoint,
+            "--pretrained",
+            pretrained,
             "--epochs",
             str(epochs),
         ]
@@ -264,7 +245,7 @@ def evaluate(
             matplotlib.use("Agg")
             import matplotlib.pyplot as plt
 
-            figure, axis = plt.subplots(figsize=(6.2, 5.2))
+            figure, axis = plt.subplots(figsize=(11, 8))
             values = [[float(item) for item in row] for row in matrix]
             image = axis.imshow(values, cmap="Blues")
             axis.set_xticks(range(len(classes)))
@@ -294,9 +275,9 @@ def evaluate(
             print(f"mlflow confusion matrix figure failed: {error}", flush=True)
 
 
-def attach(task, cpu, memory_request, memory_limit):
+def attach(task, cpu, memory_request, memory_limit, cpu_limit="1"):
     task.set_caching_options(False)
-    task.set_cpu_request(cpu).set_cpu_limit("1")
+    task.set_cpu_request(cpu).set_cpu_limit(cpu_limit)
     task.set_memory_request(memory_request).set_memory_limit(memory_limit)
     kubernetes.mount_pvc(task, pvc_name="cv-data", mount_path="/data")
     return task
@@ -304,31 +285,33 @@ def attach(task, cpu, memory_request, memory_limit):
 
 @dsl.pipeline(name=PIPELINE_NAME, description=DESCRIPTION)
 def cv_shard_pipeline(
-    raw_dir: str = "/data/raw",
     shard_dir: str = "/data/shards",
     metrics_dir: str = "/data/metrics",
-    checkpoint: str = "/data/models/resnet18.pt",
-    max_per_class: int = 0,
-    epochs: int = 1,
+    checkpoint: str = "/data/models/resnet50.pt",
+    pretrained: str = "/data/models/resnet50-imagenet.pth",
+    train_per_class: int = 5000,
+    test_per_class: int = 500,
+    epochs: int = 5,
 ):
-    split = attach(
-        split_dataset(raw_dir=raw_dir, shard_dir=shard_dir, max_per_class=max_per_class),
-        "500m",
-        "512Mi",
-        "2Gi",
-    )
-    packed = attach(
-        pack_shards(shard_dir=shard_dir, split_file=split.outputs["split_file"]),
-        "500m",
-        "1Gi",
-        "2Gi",
+    prepared = attach(
+        prepare_dataset(
+            shard_dir=shard_dir,
+            weights=pretrained,
+            train_per_class=train_per_class,
+            test_per_class=test_per_class,
+        ),
+        "2",
+        "4Gi",
+        "8Gi",
+        cpu_limit="2",
     )
     trained = attach(
         train(
             metrics_dir=metrics_dir,
             checkpoint=checkpoint,
+            pretrained=pretrained,
             epochs=epochs,
-            manifest=packed.outputs["manifest"],
+            manifest=prepared.outputs["manifest"],
         ),
         "500m",
         "512Mi",
@@ -338,7 +321,7 @@ def cv_shard_pipeline(
         evaluate(
             metrics_dir=metrics_dir,
             checkpoint=checkpoint,
-            manifest=packed.outputs["manifest"],
+            manifest=prepared.outputs["manifest"],
         ),
         "500m",
         "512Mi",
@@ -425,7 +408,7 @@ def submit(path=PACKAGE, parameters=None):
             description=DESCRIPTION,
             namespace=NAMESPACE,
         )
-    run_name = "overhead-" + time.strftime("%H%M%S")
+    run_name = "rareplanes-" + time.strftime("%H%M%S")
     reference = kfp_server_api.V2beta1PipelineVersionReference(
         pipeline_id=pipeline_id,
         pipeline_version_id=version_id,
@@ -460,37 +443,32 @@ def submit(path=PACKAGE, parameters=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--epochs", type=int, default=1)
-    parser.add_argument("--max-per-class", type=int, default=0)
-    parser.add_argument("--raw-dir", default="/data/raw")
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--train-per-class", type=int, default=5000)
+    parser.add_argument("--test-per-class", type=int, default=500)
     parser.add_argument("--shard-dir", default="/data/shards")
     parser.add_argument("--metrics-dir", default="/data/metrics")
-    parser.add_argument("--checkpoint", default="/data/models/resnet18.pt")
+    parser.add_argument("--checkpoint", default="/data/models/resnet50.pt")
+    parser.add_argument("--pretrained", default="/data/models/resnet50-imagenet.pth")
     args = parser.parse_args()
     changed = (
-        args.epochs != 1
-        or args.max_per_class != 0
-        or args.raw_dir != "/data/raw"
+        args.epochs != 5
+        or args.train_per_class != 5000
+        or args.test_per_class != 500
         or args.shard_dir != "/data/shards"
         or args.metrics_dir != "/data/metrics"
-        or args.checkpoint != "/data/models/resnet18.pt"
+        or args.checkpoint != "/data/models/resnet50.pt"
+        or args.pretrained != "/data/models/resnet50-imagenet.pth"
     )
-    if args.max_per_class > 0 and args.shard_dir.rstrip("/") == "/data/shards":
-        raise SystemExit(
-            "A subset run deletes shards in --shard-dir. Use a directory other than /data/shards."
-        )
-    if args.max_per_class > 0 and args.checkpoint == "/data/models/resnet18.pt":
-        raise SystemExit("A subset run must use a --checkpoint other than /data/models/resnet18.pt.")
-    if args.max_per_class > 0 and args.metrics_dir.rstrip("/") == "/data/metrics":
-        raise SystemExit("A subset run must use a --metrics-dir other than /data/metrics.")
     parameters = None
     if changed:
         parameters = {
-            "raw_dir": args.raw_dir,
             "shard_dir": args.shard_dir,
             "metrics_dir": args.metrics_dir,
             "checkpoint": args.checkpoint,
-            "max_per_class": args.max_per_class,
+            "pretrained": args.pretrained,
+            "train_per_class": args.train_per_class,
+            "test_per_class": args.test_per_class,
             "epochs": args.epochs,
         }
     submit(parameters=parameters)

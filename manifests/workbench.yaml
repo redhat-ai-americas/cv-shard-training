@@ -19,7 +19,7 @@ metadata:
     opendatahub.io/user: admin
     opendatahub.io/username: admin
     openshift.io/display-name: CV shard training
-    openshift.io/description: Generate images, pack shards, and launch the training pipeline
+    openshift.io/description: Prepare RarePlanes crops and launch the ResNet-50 training pipeline
 spec:
   template:
     spec:
