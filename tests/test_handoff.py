@@ -8,7 +8,7 @@ from pathlib import Path
 import gpu_sample
 import prepare_rareplanes
 import submit_trainjob
-from rareplanes_classes import CLASSES, classify_make, interior_box
+from rareplanes_classes import CLASSES, aircraft_taxonomy, classify_make, interior_box, makes_by_class
 
 
 class GpuMetricsTest(unittest.TestCase):
@@ -194,6 +194,31 @@ class RarePlanesClassTest(unittest.TestCase):
         self.assertEqual(second["image_count"], 4)
         self.assertTrue((root / "artifact.json").is_file())
         self.assertFalse(prepare_rareplanes.stamp_matches(prepare_rareplanes.read_stamp(work_dir / "stamp.json"), {**config, "seed": 99}))
+
+
+class AircraftTaxonomyTest(unittest.TestCase):
+    def test_every_make_is_predicted_or_excluded(self):
+        grouped, excluded = makes_by_class()
+        assigned = [make for names in grouped.values() for make in names]
+        self.assertEqual(sorted(assigned + excluded), sorted(rareplanes_makes()))
+        self.assertIn("Cessna_172", grouped["small_single_prop"])
+        self.assertIn("Cessna_310", grouped["small_multi_prop"])
+        self.assertIn("LockheedCorp_L-1011-TriStar", excluded)
+        self.assertNotIn("LockheedCorp_L-1011-TriStar", assigned)
+
+    def test_catalog_matches_the_class_rules(self):
+        catalog = aircraft_taxonomy()
+        self.assertEqual([row["class"] for row in catalog["classes"]], list(CLASSES))
+        small_jet = next(row for row in catalog["classes"] if row["class"] == "small_jet")
+        self.assertEqual(small_jet["attributes"]["propulsion"], "jet")
+        self.assertEqual(small_jet["attributes"]["faa_wingspan_class"], "1")
+        self.assertIn("Bombardier_Learjet", small_jet["possible_makes"])
+
+
+def rareplanes_makes():
+    from rareplanes_classes import MAKES
+
+    return list(MAKES)
 
 
 if __name__ == "__main__":

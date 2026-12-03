@@ -1,0 +1,37 @@
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: rareplanes-resnet50
+  namespace: cv-shard-training
+  labels:
+    opendatahub.io/dashboard: "true"
+  annotations:
+    modelFormat: onnx
+    opendatahub.io/hardware-profile-name: default-profile
+    opendatahub.io/hardware-profile-namespace: redhat-ods-applications
+    opendatahub.io/hardware-profile-resource-version: "259753"
+    opendatahub.io/model-type: predictive
+    openshift.io/display-name: rareplanes-resnet50
+    security.opendatahub.io/enable-auth: "false"
+    serving.kserve.io/deploymentMode: Standard
+spec:
+  predictor:
+    automountServiceAccountToken: false
+    deploymentStrategy:
+      type: RollingUpdate
+    maxReplicas: 1
+    minReplicas: 1
+    timeout: 30
+    model:
+      modelFormat:
+        name: onnx
+        version: "1"
+      runtime: rareplanes-resnet50
+      storageUri: pvc://cv-data/models/rareplanes-resnet50
+      resources:
+        requests:
+          cpu: "2"
+          memory: 4Gi
+        limits:
+          cpu: "2"
+          memory: 4Gi

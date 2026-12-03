@@ -1,0 +1,28 @@
+apiVersion: mcp.x-k8s.io/v1alpha1
+kind: MCPServer
+metadata:
+  name: rareplanes-mcp
+  namespace: cv-shard-training
+spec:
+  source:
+    type: ContainerImage
+    containerImage:
+      ref: image-registry.openshift-image-registry.svc:5000/cv-shard-training/rareplanes-mcp:latest
+      pullPolicy: Always
+  config:
+    port: 8080
+    path: /mcp
+    env:
+      - name: INFERENCE_URL
+        value: http://rareplanes-resnet50-predictor.cv-shard-training.svc.cluster.local/v2/models/rareplanes-resnet50/infer
+  mcp:
+    stateless: true
+  runtime:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 100m
+        memory: 512Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi

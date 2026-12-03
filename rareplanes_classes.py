@@ -79,6 +79,45 @@ MAKES = {
 RULES = "rareplanes-faa-v1"
 MIN_SIDE = 8
 
+# The same rules as class_name(), written out for a tool response.
+CLASS_ATTRIBUTES = {
+    "small_single_prop": {
+        "faa_wingspan_class": "1",
+        "propulsion": "propeller",
+        "engines": "1",
+    },
+    "small_multi_prop": {
+        "faa_wingspan_class": "1",
+        "propulsion": "propeller",
+        "engines": "2 or more",
+    },
+    "small_jet": {
+        "faa_wingspan_class": "1",
+        "propulsion": "jet",
+        "engines": "1 or more",
+    },
+    "medium_prop": {
+        "faa_wingspan_class": "2 or 3",
+        "propulsion": "propeller",
+        "engines": "1 or more",
+    },
+    "medium_twin_jet": {
+        "faa_wingspan_class": "2 or 3",
+        "propulsion": "jet",
+        "engines": "2",
+    },
+    "large_twin_jet": {
+        "faa_wingspan_class": "4 or larger",
+        "propulsion": "jet",
+        "engines": "2",
+    },
+    "large_quad_jet": {
+        "faa_wingspan_class": "4 or larger",
+        "propulsion": "jet",
+        "engines": "4",
+    },
+}
+
 
 def class_name(faa, propulsion, engines):
     """Map one aircraft's attributes to a class name, or None when it is excluded."""
@@ -111,6 +150,41 @@ def classify_make(make):
     if name is None:
         return "excluded"
     return name
+
+
+def makes_by_class():
+    """Group known makes by the class the model can predict."""
+    grouped = {name: [] for name in CLASSES}
+    excluded = []
+    for make in sorted(MAKES):
+        name = class_name(*MAKES[make])
+        if name is None:
+            excluded.append(make)
+        else:
+            grouped[name].append(make)
+    return grouped, excluded
+
+
+def class_profile(name):
+    """Attributes and the makes that fall in one class."""
+    if name not in CLASS_ATTRIBUTES:
+        raise KeyError(name)
+    grouped, _excluded = makes_by_class()
+    return {
+        "class": name,
+        "attributes": dict(CLASS_ATTRIBUTES[name]),
+        "possible_makes": list(grouped[name]),
+    }
+
+
+def aircraft_taxonomy():
+    """Full class catalog, including makes the seven-way model excludes."""
+    grouped, excluded = makes_by_class()
+    return {
+        "rules": RULES,
+        "classes": [class_profile(name) for name in CLASSES],
+        "excluded_makes": excluded,
+    }
 
 
 def class_id(make):
