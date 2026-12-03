@@ -1,6 +1,8 @@
 # RarePlanes training
 
-Fine-tune an aircraft classifier on OpenShift AI 3.5. A workbench starts one pipeline. That pipeline builds a balanced dataset from the public [RarePlanes](https://www.iqt.org/library/rareplanes-public-user-guide) synthetic images, fine-tunes ImageNet ResNet-50 on two GPUs, and writes the held-out scores to MLflow.
+Fine-tune an aircraft classifier on OpenShift AI 3.5 and serve it as an MCP tool a chat model can call. A workbench starts one pipeline. That pipeline builds a balanced dataset from the public [RarePlanes](https://www.iqt.org/library/rareplanes-public-user-guide) synthetic images, fine-tunes ImageNet ResNet-50 on two GPUs, and writes the held-out scores to MLflow.
+
+[docs/setup.md](docs/setup.md) is the ordered setup. This repo covers training, the CPU serving deployment, and the MCP server. Deploying a chat model and granting access to it are done outside this repo.
 
 With the defaults, two L40S GPUs finish five epochs in about three minutes. Held-out accuracy is about 99% on 3,500 images. The mistakes that remain are mostly medium twin jets confused with large twin jets.
 
@@ -82,7 +84,7 @@ Editing a script in the git checkout does not change a run. The pods execute the
 
 ## Prerequisites
 
-OpenShift AI 3.5, with a cluster admin having already enabled:
+OpenShift AI 3.5, with these already enabled:
 
 - The MLflow operator and an `mlflow` custom resource. A small server uses SQLite and a volume for artifacts. [Install and configure MLflow](https://docs.redhat.com/en/documentation/red_hat_openshift_ai_self-managed/3.5/html/working_with_mlflow/installing-mlflow_mlflow).
 - Data science pipelines, so the project can own a pipeline server.
@@ -93,7 +95,7 @@ OpenShift AI 3.5, with a cluster admin having already enabled:
 - An S3 bucket for pipeline artifacts, and keys you can put in a secret. The bucket is separate from the MLflow artifact store. It is also separate from the public RarePlanes bucket, which the prepare step reads anonymously.
 - Egress from pipeline pods to `rareplanes-public` in `us-west-2` and to `download.pytorch.org`.
 
-Training does not use MaaS or Kueue. The checkpoint stays on the shared volume. The chat models in [manifests/llm-deploy-models.yaml](manifests/llm-deploy-models.yaml) are separate GPU deployments, and they do use the MaaS gateway. Nothing in this repo installs OpenShift, the OpenShift AI operator, the MLflow operator, the GPU operator, a storage class, or a Trainer runtime.
+Training does not use MaaS or Kueue. The checkpoint stays on the shared volume. A chat model, if you add one, is a separate deployment. Nothing in this repo installs OpenShift, the OpenShift AI operator, the MLflow operator, the GPU operator, a storage class, or a Trainer runtime.
 
 ## Configuration
 
@@ -116,8 +118,7 @@ Values in the repo match one sandbox. Change them before applying the manifests 
 | Pipeline version | `pipeline.py` `VERSION_NAME` | `v1` | A new name each time the graph changes. Versions are immutable |
 | Classifier service | `manifests/rareplanes-inferenceservice.yaml` | `rareplanes-resnet50` in `cv-shard-training` | CPU only. onnx-1. No route and no token |
 | MCP image and server | `scripts/build-mcp.sh`, `manifests/rareplanes-mcpserver.yaml` | `rareplanes-mcp:latest` | Rebuild after a class-map change, then delete the MCP pod |
-| Chat models | `manifests/llm-deploy-models.yaml` | `gpt-oss-20b` and `ministral-3-14b` in `llm-deploy` | One L40S each. Change the node type and hardware profile on another cluster |
-| Demo login | `manifests/ai-dev-rolebinding.yaml` | group `ai-dev` has `edit` on this project | The group has to exist. MaaS access is a separate subscription |
+| Chat model | Not in this repo. See [docs/setup.md](docs/setup.md) | — | A tool-calling model published as a MaaS endpoint |
 
 `pipeline.py` uses `verify_ssl=False` when it talks to the in-cluster pipeline API from the workbench. The workflow controller still needs the cluster CA, which is `SSL_CERT_FILE=/kfp/certs/ca.crt` in the workflow ConfigMap. Apply that ConfigMap before `dspa.yaml`. Leave the generated ConfigMap `ds-pipeline-workflow-controller-dspa` alone. The operator replaces it.
 
@@ -134,8 +135,6 @@ On a server that is already running, do not full-apply `dspa.yaml`. The file is 
 | `manifests/rareplanes-servingruntime.yaml` | Project ServingRuntime copied from the OpenVINO template |
 | `manifests/rareplanes-inferenceservice.yaml` | CPU ONNX inference service on `cv-data` |
 | `manifests/rareplanes-mcpserver.yaml` | MCP server that calls the inference service |
-| `manifests/llm-deploy-models.yaml` | Two single-GPU chat models and their MaaS model refs |
-| `manifests/ai-dev-rolebinding.yaml` | Lets group `ai-dev` edit this project |
 
 ## Training defaults
 
@@ -213,7 +212,7 @@ A later training run does not refresh the ONNX file. Run `export_onnx.py` again,
 
 ## MCP tool
 
-The classifier is an MCP server so a later UI can pass photo bytes into a tool. The Gen AI Playground is not wired to it. The playground image control does not fill an arbitrary tool argument.
+The classifier is an MCP server so a later UI can pass photo bytes into a tool.
 
 The server is stateless. One call returns the class, the confidence, the wingspan and propulsion attributes, and the dataset makes that fall in that class. A batch of up to eight images also returns a tally for that call only. A running total across uploads belongs in the UI session.
 
@@ -229,28 +228,11 @@ The MCP Lifecycle Operator and the dashboard flag `mcpCatalog: true` have to be 
 
 DNS rebinding protection is off in `mcp/server.py`. The pod is called by a cluster DNS name, and the default protection answers those requests with HTTP 421.
 
-## Chat models
+## Chat model
 
-`manifests/llm-deploy-models.yaml` is the record of the two models deployed for the agent. Each one asks for one GPU.
+Deploy a tool-calling model from the catalog and publish it as a MaaS endpoint, then give callers access. This repo does not include that deployment. The steps are in [docs/setup.md](docs/setup.md).
 
-| Name | Catalog model | Why this one |
-| --- | --- | --- |
-| `gpt-oss-20b` | `RedHatAI/gpt-oss-20b-essential` | Smaller tool-calling model. vLLM needs `--tool-call-parser openai` |
-| `ministral-3-14b` | `RedHatAI/Ministral-3-14B-Instruct-2512` | Larger tool-calling model, FP8, one L40S. Parser `mistral` |
-
-Both set `--enable-auto-tool-choice` and `--max-model-len 8192`. The node selector `g6e.2xlarge` and the hardware profile resource version match this sandbox. Change both before applying the file on another cluster.
-
-The file also contains the `MaaSModelRef` objects that publish the models to MaaS. On this sandbox those refs are not applied yet, and the existing subscriptions still name the deleted models. Apply the refs only after each `LLMInferenceService` is Ready, then edit the subscriptions and the matching authorization policies together. A subscription without a policy returns 403. A policy without a subscription returns 429.
-
-`manifests/ai-dev-rolebinding.yaml` lets group `ai-dev` open this project. That is project RBAC. It does not grant a MaaS token quota.
-
-## What is left
-
-The classifier, the MCP server, and both chat models are running on this sandbox. The agent UI is not, and a MaaS call from group `ai-dev` will fail until the subscriptions move to the new models.
-
-1. Apply the two `MaaSModelRef` objects. Edit `ai-dev-sub` and `admin-maas-sub` so they include `gpt-oss-20b` and `ministral-3-14b`. Leave `ds-team-sub` on `gpt-oss-20b` only. Update the matching authorization policies to the same groups and models. Each model needs a token limit.
-2. Log in as a member of `ai-dev`, create a MaaS API key, and send one chat completion that includes a tool definition. Confirm the call on the observability dashboard. A key created as `admin` is counted on the admin subscription.
-3. Build the upload UI in this project. It takes one or more crops and a question, calls the MaaS model with these MCP tools declared, and runs `classify_aircraft_batch` itself when the model asks for a classification. The UI adds each returned tally into a session total. The model writes the answer from the tool JSON. The playground stays unwired.
+The upload UI, which is still to build, calls that endpoint with the MCP tools declared. When the model asks for a classification, the UI runs `classify_aircraft_batch` with the uploaded bytes and adds the returned tally to a session total. The model writes the answer from the tool JSON.
 
 ## Repository layout
 
@@ -269,7 +251,8 @@ The classifier, the MCP server, and both chat models are running on this sandbox
 | `tests/test_export.py` | ONNX output paths. No cluster and no PyTorch |
 | `mcp/` | MCP server image. `rareplanes_classes.py` is copied here only for a build |
 | `scripts/build-mcp.sh` | Copy the class map, build the image, and recycle the MCP pod |
-| `manifests/` | Project, volumes, workbench, pipeline server, TrainJob RBAC, the model server, the MCP server, and the chat models |
+| `docs/setup.md` | Ordered setup for another cluster |
+| `manifests/` | Project, volumes, workbench, pipeline server, TrainJob RBAC, the model server, and the MCP server |
 
 ```bash
 python -m unittest tests.test_handoff tests.test_export
