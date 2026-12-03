@@ -8,7 +8,7 @@ With the defaults, two L40S GPUs finish five epochs in about three minutes. Held
 
 The seven classes are `small_single_prop`, `small_multi_prop`, `small_jet`, `medium_prop`, `medium_twin_jet`, `large_twin_jet`, and `large_quad_jet`. Each class is capped at 5,000 training crops and 500 held-out crops. Crops are 224×224.
 
-RarePlanes is published by CosmiQ Works and AI.Reverie under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The images stay on the shared volume. They are not in git. Seven small crops used by the MCP image are the exception. They are in `mcp/samples/`.
+RarePlanes is published by CosmiQ Works and AI.Reverie under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The images stay on the shared volume. They are not in git. Two small sets are the exception: the MCP self-check crops in `mcp/samples/`, and the real overhead crops in `chat/demo-images/`.
 
 ## Quick start
 
@@ -118,7 +118,7 @@ Values in the repo match one sandbox. Change them before applying the manifests 
 | Pipeline version | `pipeline.py` `VERSION_NAME` | `v1` | A new name each time the graph changes. Versions are immutable |
 | Classifier service | `manifests/rareplanes-inferenceservice.yaml` | `rareplanes-resnet50` in `cv-shard-training` | CPU only. onnx-1. No route and no token |
 | MCP image and server | `scripts/build-mcp.sh`, `manifests/rareplanes-mcpserver.yaml` | `rareplanes-mcp:latest` | Rebuild after a class-map change, then delete the MCP pod |
-| Chat model | Not in this repo. See [docs/setup.md](docs/setup.md) | — | A tool-calling model published as a MaaS endpoint |
+| Chat model | Environment for `chat/app.py`. Defaults are in `chat/agent.py` | This sandbox's MaaS endpoint and the in-cluster MCP server | Set `MAAS_API_KEY`. Override `MAAS_BASE_URL`, `MAAS_MODEL`, or `MCP_URL` |
 
 `pipeline.py` uses `verify_ssl=False` when it talks to the in-cluster pipeline API from the workbench. The workflow controller still needs the cluster CA, which is `SSL_CERT_FILE=/kfp/certs/ca.crt` in the workflow ConfigMap. Apply that ConfigMap before `dspa.yaml`. Leave the generated ConfigMap `ds-pipeline-workflow-controller-dspa` alone. The operator replaces it.
 
@@ -212,7 +212,7 @@ A later training run does not refresh the ONNX file. Run `export_onnx.py` again,
 
 ## MCP tool
 
-The classifier is an MCP server so a later UI can pass photo bytes into a tool.
+The classifier is an MCP server. The chat UI passes photo bytes into a tool when the model asks for a classification.
 
 The server is stateless. One call returns the class, the confidence, the wingspan and propulsion attributes, and the dataset makes that fall in that class. A batch of up to eight images also returns a tally for that call only. A running total across uploads belongs in the UI session.
 
@@ -232,7 +232,27 @@ DNS rebinding protection is off in `mcp/server.py`. The pod is called by a clust
 
 Deploy a tool-calling model from the catalog and publish it as a MaaS endpoint, then give callers access. This repo does not include that deployment. The steps are in [docs/setup.md](docs/setup.md).
 
-The upload UI, which is still to build, calls that endpoint with the MCP tools declared. When the model asks for a classification, the UI runs `classify_aircraft_batch` with the uploaded bytes and adds the returned tally to a session total. The model writes the answer from the tool JSON.
+The chat UI calls that endpoint with the MCP tools declared. When the model asks for a classification, the UI runs the classify tool with the photos attached to that turn and adds the returned tally to a session total. The model writes the answer from the tool JSON.
+
+## Chat
+
+`chat/app.py` is a Gradio app you run in the workbench. It listens on port 7860. The workbench proxy serves it at `/notebook/cv-shard-training/cv-workbench/proxy/7860/`.
+
+The page is one chat and one question box. Type a question, attach overhead photos, or send both together. One photo or several is fine, up to eight. The turns stay in that browser session.
+
+The model does not receive the photo bytes. It decides when to call a tool. A general question is answered in plain language. When it asks to classify, the UI sends the photos from that turn to the MCP server and passes the tool JSON back. Ask how many of each type have been seen and the model uses `session_tally` from those tool results. That tally is the running total for the session. A `tally` field counts only that call.
+
+One browser session is one MLflow session in the experiment `rareplanes-chat`, separate from `rareplanes-classification`. A turn records the model call, each tool call, and the answer. Image bodies are not stored.
+
+The four files in `chat/demo-images/` are overhead crops from the public RarePlanes real set, made with the same `crop_jpeg` function as training. The page does not preload them. Upload them from the question box. They are CC BY-SA 4.0, the same terms as the rest of RarePlanes.
+
+```bash
+pip install -r chat/requirements.txt
+export MAAS_API_KEY=your-key
+python chat/app.py
+```
+
+`MAAS_API_KEY` stays out of git. `MAAS_BASE_URL`, `MAAS_MODEL`, and `MCP_URL` override the sandbox defaults in `chat/agent.py`. Leave the terminal open while you use the page. Ctrl+C stops the app. Installing the chat requirements can downgrade Pillow in the workbench. Training pods do not use the workbench site-packages.
 
 ## Repository layout
 
@@ -249,13 +269,15 @@ The upload UI, which is still to build, calls that endpoint with the MCP tools d
 | `pipeline.py` | Register the pipeline, if needed, and start a run |
 | `tests/test_handoff.py` | Class map, border filter, stamp skip, and metric-name checks. No cluster and no GPU |
 | `tests/test_export.py` | ONNX output paths. No cluster and no PyTorch |
+| `tests/test_chat.py` | Chat tool loop, session tally, and log redaction. No cluster |
+| `chat/` | Gradio chat. The demo crops are real overhead JPEGs |
 | `mcp/` | MCP server image. `rareplanes_classes.py` is copied here only for a build |
 | `scripts/build-mcp.sh` | Copy the class map, build the image, and recycle the MCP pod |
 | `docs/setup.md` | Ordered setup for another cluster |
 | `manifests/` | Project, volumes, workbench, pipeline server, TrainJob RBAC, the model server, and the MCP server |
 
 ```bash
-python -m unittest tests.test_handoff tests.test_export
+python -m unittest tests.test_handoff tests.test_export tests.test_chat
 ```
 
 ## Changing the pipeline

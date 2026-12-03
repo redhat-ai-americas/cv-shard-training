@@ -13,4 +13,4 @@ jobs:
         with:
           python-version: "3.12"
       - name: Unit tests
-        run: python -m unittest tests.test_handoff tests.test_export
+        run: python -m unittest tests.test_handoff tests.test_export tests.test_chat

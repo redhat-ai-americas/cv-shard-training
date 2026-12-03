@@ -11,7 +11,7 @@ Nothing in this repo installs the platform. These have to be in place already:
 - An RWX storage class for the shared data volume and an RWO class for the workbench disk and the pipeline database.
 - An S3 bucket for pipeline artifacts, separate from the public RarePlanes bucket and from the MLflow artifact store.
 - Egress to `rareplanes-public` in `us-west-2` and to `download.pytorch.org`.
-- Model as a service, if you will call a chat model from the upload UI later.
+- Model as a service, if you will call a chat model from the chat UI.
 
 ## 1. Project and training
 
@@ -90,17 +90,31 @@ This repo does not deploy a chat model, and it does not grant access to one. To 
 
 1. Deploy a tool-calling model from the model catalog and publish it as a MaaS endpoint.
 2. Give callers access to that endpoint.
-3. Point the upload UI at the endpoint. The UI sends photo bytes to `classify_aircraft_batch` and passes the tool JSON to the model. The model writes the answer. It is not the counter of record.
+3. Point the chat UI at the endpoint with `MAAS_API_KEY`. The UI keeps the conversation. When the model asks to classify, the UI sends the photos from that turn to the tool and passes the tool JSON back. The model writes the answer. It is not the counter of record.
 
-## 5. Upload UI
+## 5. Chat UI
 
-Still to build. It takes one or more crops and a question, calls the MaaS model with the three MCP tools declared, and runs `classify_aircraft_batch` when the model asks for a classification. Each call returns a tally for that batch only. The UI adds those tallies into a session total.
+In the workbench, from this repo:
+
+```bash
+pip install -r chat/requirements.txt
+export MAAS_API_KEY=your-key
+python chat/app.py
+```
+
+Keep the key out of git. Optional settings are `MAAS_BASE_URL`, `MAAS_MODEL`, and `MCP_URL`. The defaults are in `chat/agent.py`.
+
+The app listens on port 7860. Open `/notebook/cv-shard-training/cv-workbench/proxy/7860/`. The question box takes text and photos in one submit. The model decides when to classify. The conversation stays in that browser session, and the session id on the page is the MLflow session in experiment `rareplanes-chat`.
+
+Leave the terminal open. Ctrl+C stops the app. If the notebook proxy is missing, run `oc port-forward` to port 7860 and set `GRADIO_ROOT_PATH` empty before starting the app.
+
+`chat/requirements.txt` adds PyPI because the workbench package index does not include every pin. That install can downgrade Pillow in the workbench. Training pods keep their own environment.
 
 ## Checks
 
 ```bash
 oc get inferenceservice,mcpserver -n cv-shard-training
-python -m unittest tests.test_handoff tests.test_export
+python -m unittest tests.test_handoff tests.test_export tests.test_chat
 ```
 
 The inference service and the MCP server should be Ready. The unit tests need no cluster and no GPU.

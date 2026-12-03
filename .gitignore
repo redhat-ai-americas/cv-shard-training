@@ -1,4 +1,5 @@
 .tmp-*
+.cursor/
 __pycache__/
 mcp/rareplanes_classes.py
 *.pyc
